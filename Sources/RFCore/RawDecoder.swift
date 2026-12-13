@@ -25,6 +25,20 @@ public struct DecodedRaw: @unchecked Sendable {
     public let fullSize: CGSize
     /// Core Image 認定的 RAW 解碼色彩空間（線性 wide gamut）。
     public let colorSpace: CGColorSpace
+
+    /// 讓 RFCore 以外的程式碼也能組出解碼結果。
+    ///
+    /// `RenderPipeline.makeSceneMaster(decoded:parameters:)` 本來就是公開入口，但少了
+    /// 這個初始化器就沒人組得出 `DecodedRaw`，等於只有 Apple 解碼器能餵資料進來。
+    /// 替代解碼後端的驗證需要這個缺口補上。
+    public init(url: URL, image: CIImage, metadata: RawMetadata, fullSize: CGSize,
+                colorSpace: CGColorSpace) {
+        self.url = url
+        self.image = image
+        self.metadata = metadata
+        self.fullSize = fullSize
+        self.colorSpace = colorSpace
+    }
 }
 
 /// §1 RAW Decode Engine：以 Apple Core Image `CIRAWFilter` 作為前端。

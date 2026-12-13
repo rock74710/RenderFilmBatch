@@ -14,6 +14,7 @@ let package = Package(
             name: "RFCore",
             resources: [
                 .copy("Resources/FilmStyles.json"),
+                .copy("Resources/GlowPresets.json"),
                 .copy("Resources/FilmLUTs"),
                 .copy("Resources/RealESRGAN_x2plus.mlmodelc"),
                 .copy("Resources/RealESRGAN-LICENSE.txt"),

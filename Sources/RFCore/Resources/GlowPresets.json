@@ -1,0 +1,48 @@
+{
+  "schemaVersion": 1,
+  "presets": [
+    {
+      "id": "soft-portrait",
+      "name": "柔和人像",
+      "layers": [
+        { "style": "bloom", "amount": 0.2, "radius": 0.6, "threshold": 0.9 },
+        { "style": "diffusion", "amount": 0.15, "radius": 0.8 }
+      ]
+    },
+    {
+      "id": "cinema",
+      "name": "電影感",
+      "layers": [
+        { "style": "halation", "amount": 0.35, "radius": 0.45, "threshold": 0.7, "tintHue": 25, "tintAmount": 0.6 }
+      ]
+    },
+    {
+      "id": "film-scan",
+      "name": "底片翻拍",
+      "layers": [
+        { "style": "halation", "amount": 0.3, "radius": 0.15, "threshold": 0.8, "tintHue": 15, "tintAmount": 0.7 }
+      ]
+    },
+    {
+      "id": "dream-soft-focus",
+      "name": "夢境柔焦",
+      "layers": [
+        { "style": "diffusion", "amount": 0.6, "radius": 0.7, "liftBlacks": 0.3 }
+      ]
+    },
+    {
+      "id": "anamorphic",
+      "name": "變形鏡頭",
+      "layers": [
+        { "style": "streak", "amount": 0.35, "threshold": 0.8, "length": 0.5, "angle": 0, "streakCount": 2, "tintHue": 210, "tintAmount": 0.6 }
+      ]
+    },
+    {
+      "id": "light-trail",
+      "name": "光跡",
+      "layers": [
+        { "style": "motion", "amount": 0.45, "threshold": 0.8, "length": 0.6, "angle": 0 }
+      ]
+    }
+  ]
+}

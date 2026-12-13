@@ -30,6 +30,8 @@ final class BatchModel: ObservableObject {
         var skinToneLevel = 5
         var skinSmoothingEnabled = false
         var skinSmoothingLevel = 5
+        /// 膚色微調的開關（`enabled`）與六項數值，預設停用。
+        var skinToneFineTune = SkinToneFineTune()
         /// 關閉時用拍攝設定；開啟時用 `whiteBalance`（逐張自動或固定預設）。
         var whiteBalanceEnabled = false
         var whiteBalance: WhiteBalancePreset = .auto
@@ -48,6 +50,8 @@ final class BatchModel: ObservableObject {
     }
 
     private static let preferencesKey = "BatchPreferences"
+    private static let individualExportInProgressStatus = String(localized: "正在單獨輸出，請等它結束後再操作。")
+    private static let noFilesToProcessStatus = String(localized: "沒有要處理的照片；請至少勾選一張。")
 
     /// 舊版存檔缺少的欄位用預設值補上，新增設定時不會整份重置。
     private static func loadPreferences() -> Preferences {
@@ -65,7 +69,12 @@ final class BatchModel: ObservableObject {
     @Published var prefs: Preferences {
         didSet {
             invalidateExposureMatchSnapshot()
-            if prefs.inputPath != oldValue.inputPath { reloadInputFiles() }
+            if prefs.inputPath != oldValue.inputPath {
+                // 排除名單不跨資料夾：換資料夾就回到全選。
+                excluded = []
+                reloadInputFiles()
+                syncNoFilesStatus()
+            }
         }
     }
     @Published private(set) var isRunning = false
@@ -74,16 +83,22 @@ final class BatchModel: ObservableObject {
     @Published private(set) var total = 0
     @Published private(set) var status = String(localized: "選取資料夾並設定參數。")
     @Published private(set) var rows: [BatchReport.Row] = []
+    // 清單變動時建立一次索引。重複 URL 保留 firstIndex 的行為。
+    private var inputPositions: [URL: Int] = [:]
     @Published private(set) var inputFiles: [URL] = [] {
         didSet {
             if inputFiles != oldValue {
+                inputPositions = Dictionary(inputFiles.enumerated().map { ($0.element, $0.offset) },
+                                            uniquingKeysWith: { first, _ in first })
                 invalidateExposureMatchSnapshot()
                 lastExposureMatchUndo = nil
                 canUndoExposureMatch = false
+                // 換資料夾或清單變動：釋放舊解碼快取。只清快取、不取消預覽，免得沒有後續刷新時預覽卡住。
+                previewExporter?.releasePreviewSources()
                 loadThumbnails()
                 loadCurves()
                 loadExposures()
-                if let referenceFile, !inputFiles.contains(referenceFile) { self.referenceFile = nil }
+                if let referenceFile, inputPositions[referenceFile] == nil { self.referenceFile = nil }
             }
         }
     }
@@ -111,6 +126,8 @@ final class BatchModel: ObservableObject {
     @Published private(set) var selection: Set<URL> = [] {
         didSet { if selection != oldValue { invalidateExposureMatchSnapshot() } }
     }
+    /// 不處理的照片（底片條的勾選框取消勾選）。預設是空的，也就是全選；只存在記憶體，不寫進 `Preferences`。
+    @Published private(set) var excluded: Set<URL> = []
     /// 「複製曲線」存下的曲線，貼上時整份（模式與各通道）取代目標照片的曲線。
     @Published private(set) var copiedCurve: BatchCurve?
     @Published private(set) var previewImage: CGImage?
@@ -131,6 +148,8 @@ final class BatchModel: ObservableObject {
     private let previewQueue = LatestOnlyBatchPreviewQueue()
     private var previewGeneration: UInt64 = 0
     private var previewExporter: BatchExporter?
+    /// 預覽後背景預先處理下一張；同一時間最多一個，換照片或刷新預覽時取消。
+    private var prefetchTask: Task<Void, Never>?
     private var thumbnailTask: Task<Void, Never>?
     private var subscriptions: Set<AnyCancellable> = []
     private var savedExposures: [URL: BatchExposureAdjustment] = [:]
@@ -191,7 +210,7 @@ final class BatchModel: ObservableObject {
             at: input, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? [])
             .filter(BatchExporter.isSupportedInput)
             .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
-        if previewFile.map({ !inputFiles.contains($0) }) ?? true { previewFile = inputFiles.first }
+        if previewFile.map({ inputPositions[$0] == nil }) ?? true { previewFile = inputFiles.first }
     }
 
     private func makeSettings(using capturedPreferences: Preferences? = nil) -> BatchExportSettings? {
@@ -205,6 +224,7 @@ final class BatchModel: ObservableObject {
         settings.automaticStraighten = prefs.automaticStraighten
         settings.skinToneLevel = prefs.skinToneEnabled ? prefs.skinToneLevel : 0
         settings.skinSmoothingLevel = prefs.skinSmoothingEnabled ? prefs.skinSmoothingLevel : 0
+        settings.skinToneFineTune = prefs.skinToneFineTune
         settings.whiteBalance = !prefs.whiteBalanceEnabled || prefs.whiteBalance == .asShot ? .camera
             : prefs.whiteBalance == .auto ? .automatic : .preset(prefs.whiteBalance)
         settings.format = prefs.format
@@ -295,7 +315,7 @@ final class BatchModel: ObservableObject {
     }
 
     func setReferenceToPreview() {
-        guard let previewFile, inputFiles.contains(previewFile) else { return }
+        guard let previewFile, inputPositions[previewFile] != nil else { return }
         referenceFile = previewFile
         exposureMatchResult = String(localized: "亮度參考：\(previewFile.lastPathComponent)")
     }
@@ -320,7 +340,7 @@ final class BatchModel: ObservableObject {
     /// ⇧ 選取預覽照片到這張之間的範圍，預覽不變。
     func select(_ file: URL, toggle: Bool, range: Bool) {
         if range, let anchor = previewFile,
-           let a = inputFiles.firstIndex(of: anchor), let b = inputFiles.firstIndex(of: file) {
+           let a = inputPositions[anchor], let b = inputPositions[file] {
             selection = Set(inputFiles[min(a, b)...max(a, b)])
             return
         }
@@ -334,6 +354,56 @@ final class BatchModel: ObservableObject {
             selection = [file]
         }
         previewFile = file
+    }
+
+    /// 這次要處理的照片：資料夾順序，已扣掉 `excluded`。
+    var filesToProcess: [URL] { BatchProcessingSelection.filesToProcess(all: inputFiles, excluded: excluded) }
+
+    /// 批次進行中、亮度匹配中或單獨輸出中不能改排除名單（和 `start()` 的互斥規則相同）。
+    var canChangeExclusions: Bool { !isRunning && !isMatchingExposure && inProgress.isEmpty }
+
+    /// 設定 `files` 要不要處理（`isExcluded` 為 `true` 表示不處理）。只改排除名單，不動預覽照片與 `selection`。
+    func setExcluded(_ files: [URL], _ isExcluded: Bool) {
+        guard canChangeExclusions else { return }
+        applyExcluded(isExcluded ? excluded.union(files) : excluded.subtracting(files))
+    }
+
+    /// 全選：清空排除名單。
+    func selectAll() {
+        guard canChangeExclusions else { return }
+        applyExcluded([])
+    }
+
+    /// 全不選：所有照片都不處理。
+    func deselectAll() {
+        guard canChangeExclusions else { return }
+        applyExcluded(Set(inputFiles))
+    }
+
+    /// 反選：原本要處理的不處理，原本不處理的要處理。
+    func invertSelection() {
+        guard canChangeExclusions else { return }
+        applyExcluded(Set(inputFiles).subtracting(excluded))
+    }
+
+    /// 只處理 `files`，其他照片都不處理。
+    func onlyProcess(_ files: [URL]) {
+        guard canChangeExclusions else { return }
+        applyExcluded(Set(inputFiles).subtracting(files))
+    }
+
+    private func applyExcluded(_ next: Set<URL>) {
+        excluded = next
+        syncNoFilesStatus()
+    }
+
+    /// 沒有照片要處理時在狀態列提示；之後又有照片可處理，就清掉這句提示。
+    private func syncNoFilesStatus() {
+        if filesToProcess.isEmpty, !inputFiles.isEmpty {
+            status = Self.noFilesToProcessStatus
+        } else if status == Self.noFilesToProcessStatus {
+            status = ""
+        }
     }
 
     func copyCurve() { copiedCurve = previewCurve }
@@ -425,13 +495,13 @@ final class BatchModel: ObservableObject {
     /// 底片條上前後切換預覽照片。
     func stepPreview(_ offset: Int) {
         guard !inputFiles.isEmpty else { return }
-        let current = previewFile.flatMap { inputFiles.firstIndex(of: $0) } ?? 0
+        let current = previewFile.flatMap { inputPositions[$0] } ?? 0
         previewFile = inputFiles[min(max(current + offset, 0), inputFiles.count - 1)]
     }
 
     private func loadThumbnails() {
         thumbnailTask?.cancel()
-        thumbnails = thumbnails.filter { inputFiles.contains($0.key) }
+        thumbnails = thumbnails.filter { inputPositions[$0.key] != nil }
         let files = inputFiles.filter { thumbnails[$0] == nil }
         thumbnailTask = Task {
             for file in files {
@@ -453,9 +523,15 @@ final class BatchModel: ObservableObject {
     }
 
     func refreshPreview() {
+        cancelPrefetch()
         previewGeneration &+= 1
         let generation = previewGeneration
-        guard !isRunning, !isMatchingExposure, let file = previewFile, let base = makeSettings() else {
+        guard !isRunning, !isMatchingExposure, inProgress.isEmpty,
+              let file = previewFile, let base = makeSettings() else {
+            // 單獨輸出中暫停更新預覽，預覽狀態說明原因。
+            if !isRunning, !isMatchingExposure, !inProgress.isEmpty {
+                previewStatus = String(localized: "單獨輸出中，暫停更新預覽")
+            }
             Task { await previewQueue.cancel(generation: generation) }
             return
         }
@@ -494,6 +570,7 @@ final class BatchModel: ObservableObject {
                         }
                         if settings.isHDR { text += String(localized: "（預覽以 SDR 顯示）") }
                         self.previewStatus = text
+                        self.prefetchNextPreview(after: file, base: base, exporter: exporter)
                     }
                 } catch {
                     guard !Task<Never, Never>.isCancelled else { return }
@@ -507,11 +584,37 @@ final class BatchModel: ObservableObject {
         }
     }
 
+    /// 只取消進行中的預覽與預取，保留解碼快取，換照片時才能直接命中。
     private func cancelPreviewWork() {
-        previewExporter?.releasePreviewSources()
+        cancelPrefetch()
         previewGeneration &+= 1
         let generation = previewGeneration
         Task { await previewQueue.cancel(generation: generation) }
+    }
+
+    /// 取消預覽並釋放解碼快取：開始批次、亮度匹配時用。
+    private func cancelPreviewWorkAndReleaseSources() {
+        previewExporter?.releasePreviewSources()
+        cancelPreviewWork()
+    }
+
+    /// 預覽成功後，背景只解碼下一張（不準備、不渲染），解碼結果留在快取。
+    /// 用它自己的設定；失敗一律忽略，不改任何畫面狀態。
+    private func prefetchNextPreview(after file: URL, base: BatchExportSettings, exporter: BatchExporter) {
+        cancelPrefetch()
+        guard !isRunning, !isMatchingExposure, inProgress.isEmpty,
+              let index = inputPositions[file], index + 1 < inputFiles.count else { return }
+        let next = inputFiles[index + 1]
+        let nextSettings = settings(base, for: next)
+        prefetchTask = Task.detached(priority: .utility) {
+            // maxDimension 必須與 refreshPreview 相同，快取鍵才會命中。
+            _ = try? await exporter.prefetchPreviewSource(rawURL: next, settings: nextSettings, maxDimension: 1200)
+        }
+    }
+
+    private func cancelPrefetch() {
+        prefetchTask?.cancel()
+        prefetchTask = nil
     }
 
     // MARK: 批次
@@ -521,14 +624,18 @@ final class BatchModel: ObservableObject {
     }
 
     func matchAllExposure() {
-        beginExposureMatch(for: inputFiles)
+        beginExposureMatch(for: filesToProcess)
     }
 
     private func beginExposureMatch(for requestedFiles: [URL]) {
-        guard !isRunning, !isMatchingExposure else { return }
+        if !isRunning && !isMatchingExposure && !inProgress.isEmpty {
+            status = Self.individualExportInProgressStatus
+            return
+        }
+        guard !isRunning, !isMatchingExposure, inProgress.isEmpty else { return }
         saveCurves()
         let preMatchExposureSaveFailures = saveExposures()
-        guard let referenceFile, inputFiles.contains(referenceFile) else {
+        guard let referenceFile, inputPositions[referenceFile] != nil else {
             exposureMatchResult = String(localized: "請先把目前照片設為亮度參考。")
             return
         }
@@ -537,7 +644,7 @@ final class BatchModel: ObservableObject {
         let snapshotExposures = exposures
         let snapshotFiles = inputFiles
         let snapshotReference = referenceFile
-        let requested = requestedFiles.filter { snapshotFiles.contains($0) && $0 != referenceFile }
+        let requested = requestedFiles.filter { inputPositions[$0] != nil && $0 != referenceFile }
         guard !requested.isEmpty else {
             exposureMatchResult = String(localized: "沒有可匹配的照片；請選取參考照以外的照片。")
             return
@@ -561,7 +668,7 @@ final class BatchModel: ObservableObject {
             return
         }
 
-        cancelPreviewWork()
+        cancelPreviewWorkAndReleaseSources()
         exposureMatchRevision &+= 1
         let revision = exposureMatchRevision
         isMatchingExposure = true
@@ -671,8 +778,78 @@ final class BatchModel: ObservableObject {
 
     func cancelExposureMatch() { exposureMatchTask?.cancel() }
 
+    /// 判斷底片條上的單張輸出是否可以執行。
+    func canExportIndividually(_ file: URL) -> Bool {
+        guard inputPositions[file] != nil, !isRunning, !isMatchingExposure,
+              inProgress.isEmpty, !prefs.outputPath.isEmpty else { return false }
+        let output = URL(fileURLWithPath: prefs.outputPath, isDirectory: true)
+        return (try? output.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+    }
+
+    /// 輸出底片條右鍵指定的照片，不動 isRunning／completed／total。
+    func exportIndividually(_ file: URL) {
+        guard canExportIndividually(file) else {
+            guard inputPositions[file] != nil else { return }
+            let output = URL(fileURLWithPath: prefs.outputPath, isDirectory: true)
+            if prefs.outputPath.isEmpty ||
+                (try? output.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) != true {
+                status = String(localized: "請選取有效的輸出資料夾。")
+            }
+            return
+        }
+        let output = URL(fileURLWithPath: prefs.outputPath, isDirectory: true)
+        guard let baseSettings = makeSettings() else { return }
+        let fileSettings = settings(baseSettings, for: file)
+        guard let fileIndex = inputPositions[file] else { return }
+        let names = Self.outputNames(for: inputFiles)
+        let startName = names[fileIndex]
+        let reservedNames = Set(names.enumerated()
+            .filter { $0.offset != fileIndex }
+            .map { output.appendingPathComponent($0.element)
+                .appendingPathExtension(fileSettings.exporterFormat.fileExtension) })
+        let destination = nextOutputURL(for: file, in: output,
+                                        extension: fileSettings.exporterFormat.fileExtension,
+                                        reserved: reservedNames,
+                                        startingName: startName)
+        let exporter: BatchExporter
+        do {
+            exporter = try makeExporter()
+        } catch {
+            let message = String(describing: error)
+            publishIndividualRow(file, outcome: .failed(message))
+            status = String(localized: "無法啟動渲染器：\(message)")
+            return
+        }
+
+        cancelPreviewWork()
+        inProgress.insert(file)
+        status = String(localized: "單獨輸出中：\(file.lastPathComponent)")
+        refreshPreview() // 立即顯示「暫停更新預覽」，不必等下一次刷新
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let result = try await exporter.process(rawURL: file, outputURL: destination,
+                                                        settings: fileSettings, exposureEV: nil)
+                self.inProgress.remove(file)
+                self.publishIndividualRow(file, outcome: .exported(result))
+                self.refreshPreview()
+                self.status = String(localized: "單獨輸出完成：\(result.outputURL.lastPathComponent)")
+            } catch {
+                let message = String(describing: error)
+                self.inProgress.remove(file)
+                self.publishIndividualRow(file, outcome: .failed(message))
+                self.refreshPreview()
+                self.status = String(localized: "單獨輸出失敗：\(message)")
+            }
+        }
+    }
+
     func start() {
-        guard !isRunning, !isMatchingExposure else { return }
+        if !isRunning && !isMatchingExposure && !inProgress.isEmpty {
+            status = Self.individualExportInProgressStatus
+            return
+        }
+        guard !isRunning, !isMatchingExposure, inProgress.isEmpty else { return }
         let output = URL(fileURLWithPath: prefs.outputPath, isDirectory: true)
         saveCurves()
         let exposureSaveFailures = saveExposures()
@@ -683,10 +860,14 @@ final class BatchModel: ObservableObject {
             status = String(localized: "請選取有效的輸入與輸出資料夾。")
             return
         }
-        let files = inputFiles
-        guard !files.isEmpty else { status = String(localized: "資料夾內沒有支援的照片（RAW／JPEG／HEIC）。"); return }
+        guard !inputFiles.isEmpty else { status = String(localized: "資料夾內沒有支援的照片（RAW／JPEG／HEIC）。"); return }
+        // `allFiles` 決定輸出檔名，`files` 只含這次要處理的照片。
+        let allFiles = inputFiles
+        let files = filesToProcess
+        guard !files.isEmpty else { status = Self.noFilesToProcessStatus; return }
         guard let settings = makeSettings() else { return }
         let fileSettings = files.map { self.settings(settings, for: $0) }
+        let allFileSettings = allFiles.map { self.settings(settings, for: $0) }
         let exporters: [BatchExporter]
         do {
             exporters = try (0..<effectiveConcurrency).map { _ in try makeExporter() }
@@ -695,7 +876,7 @@ final class BatchModel: ObservableObject {
             return
         }
 
-        cancelPreviewWork()
+        cancelPreviewWorkAndReleaseSources()
         completed = 0
         total = files.count
         rows = []
@@ -709,45 +890,55 @@ final class BatchModel: ObservableObject {
             defer { ProcessInfo.processInfo.endActivity(activity) }
 
             // 決定每張的輸出位置；略過模式下已存在的直接記為略過。
+            // 迴圈跑整個輸入資料夾：排除的照片照同樣規則佔用檔名，只是不進 pending 與 outcomes。
             var pending: [(index: Int, destination: URL)] = []
             var reserved: Set<URL> = []
             var outcomes = [BatchReport.Outcome?](repeating: nil, count: files.count)
-            let names = Self.outputNames(for: files)
-            for (index, file) in files.enumerated() {
-                let plain = output.appendingPathComponent(names[index])
-                    .appendingPathExtension(settings.exporterFormat.fileExtension)
+            // 檔名依整個輸入資料夾決定，排除的照片不改變其他照片的檔名（略過模式靠檔名判斷是否已輸出）。
+            let names = Dictionary(uniqueKeysWithValues: zip(allFiles, Self.outputNames(for: allFiles)))
+            let plainURL = { (file: URL) in
+                output.appendingPathComponent(names[file]!).appendingPathExtension(settings.exporterFormat.fileExtension)
+            }
+            let filePositions = Dictionary(uniqueKeysWithValues: zip(files, files.indices))
+            for file in allFiles {
+                let plain = plainURL(file)
+                let fileIndex = filePositions[file]  // 排除的照片為 nil
                 if skipExisting && FileManager.default.fileExists(atPath: plain.path) {
-                    outcomes[index] = .skipped
+                    if let fileIndex { outcomes[fileIndex] = .skipped }
                 } else {
                     let destination = skipExisting && !reserved.contains(plain) ? plain
                         : nextOutputURL(for: file, in: output, extension: settings.exporterFormat.fileExtension,
                                         reserved: reserved)
                     reserved.insert(destination)
-                    pending.append((index, destination))
+                    if let fileIndex { pending.append((fileIndex, destination)) }
                 }
             }
             completed = files.count - pending.count
             publishRows(files, outcomes)
 
-            // EV 平滑：先分析每張的 EV，同組取中位數。
-            var exposure = [Double?](repeating: nil, count: files.count)
+            // EV 平滑：分組與分析都用整個輸入資料夾（排除的照片也分析，只是不輸出），同組取中位數。
+            // 略過的照片不分析，和沒有排除時相同；要處理的照片只取自己的平滑值。
+            var exposure = [Double?](repeating: nil, count: allFiles.count)
             if smooth && !pending.isEmpty {
-                let smoothIndices = pending.map(\.index)
+                let analyzeIndices = allFiles.indices.filter { index in
+                    !(skipExisting && FileManager.default.fileExists(atPath: plainURL(allFiles[index]).path))
+                }
                 var analyzed = 0
-                await forEachConcurrently(smoothIndices, exporters: exporters) { exporter, index in
-                    try await exporter.analyzeExposure(rawURL: files[index], settings: fileSettings[index])
+                await forEachConcurrently(analyzeIndices, exporters: exporters) { exporter, index in
+                    try await exporter.analyzeExposure(rawURL: allFiles[index], settings: allFileSettings[index])
                 } handle: { index, result in
                     analyzed += 1
-                    self.status = String(localized: "分析曝光：\(analyzed)/\(smoothIndices.count)")
+                    self.status = String(localized: "分析曝光：\(analyzed)/\(analyzeIndices.count)")
                     exposure[index] = try? result.get()
                 }
-                let groups = BatchExposureSmoothing.groups(files.map(BatchExposureSmoothing.Shot.read))
+                let groups = BatchExposureSmoothing.groups(allFiles.map(BatchExposureSmoothing.Shot.read))
                 exposure = BatchExposureSmoothing.smoothed(evs: exposure, groups: groups)
             }
 
             let started = Date()
             var finishedHere = 0
-            let smoothedEV = exposure
+            let allPositions = Dictionary(uniqueKeysWithValues: zip(allFiles, allFiles.indices))
+            let smoothedEV = files.map { exposure[allPositions[$0]!] }
             let destinations = Dictionary(uniqueKeysWithValues: pending.map { ($0.index, $0.destination) })
             await forEachConcurrently(pending.map(\.index), exporters: exporters) { exporter, index in
                 try await exporter.process(rawURL: files[index], outputURL: destinations[index]!,
@@ -805,6 +996,15 @@ final class BatchModel: ObservableObject {
     private func publishRows(_ files: [URL], _ outcomes: [BatchReport.Outcome?]) {
         rows = zip(files, outcomes).compactMap { file, outcome in
             outcome.map { BatchReport.Row(file: file.lastPathComponent, outcome: $0) }
+        }
+    }
+
+    private func publishIndividualRow(_ file: URL, outcome: BatchReport.Outcome) {
+        let row = BatchReport.Row(file: file.lastPathComponent, outcome: outcome)
+        if let index = rows.firstIndex(where: { $0.file == row.file }) {
+            rows[index] = row
+        } else {
+            rows.append(row)
         }
     }
 
@@ -891,8 +1091,8 @@ final class BatchModel: ObservableObject {
     }
 
     private func nextOutputURL(for input: URL, in folder: URL, extension ext: String,
-                               reserved: Set<URL>) -> URL {
-        let stem = input.deletingPathExtension().lastPathComponent
+                               reserved: Set<URL>, startingName: String? = nil) -> URL {
+        let stem = startingName ?? input.deletingPathExtension().lastPathComponent
         var candidate = folder.appendingPathComponent(stem).appendingPathExtension(ext)
         var number = 2
         while FileManager.default.fileExists(atPath: candidate.path) || reserved.contains(candidate) {

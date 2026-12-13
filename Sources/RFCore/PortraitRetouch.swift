@@ -164,7 +164,9 @@ public enum PortraitRetouch {
     }
 
     /// 只留下和這張臉膚色接近的像素，排除橢圓內的頭髮、背景和衣服。
-    private static func skinGate(_ hard: [UInt8], rgba: Data, bytesPerRow: Int, width: Int, height: Int) -> [UInt8] {
+    /// `known` 給定時直接當膚色參考（範圍擴張用）；`tolerance` 同比例放寬色差與明度差的門檻，1 為原本的寬度。
+    private static func skinGate(_ hard: [UInt8], rgba: Data, bytesPerRow: Int, width: Int, height: Int,
+                                 known: SIMD3<Double>? = nil, tolerance: Double = 1) -> [UInt8] {
         let decode = (0..<256).map { v -> Double in
             let c = Double(v) / 255
             return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4)
@@ -184,13 +186,13 @@ public enum PortraitRetouch {
         }
         guard inside.count >= 20 else { return [UInt8](repeating: 0, count: hard.count) }
         func median(_ values: [Double]) -> Double { values.sorted()[values.count / 2] }
-        let reference = SIMD3(median(inside.map { labs[$0].x }), median(inside.map { labs[$0].y }),
-                              median(inside.map { labs[$0].z }))
+        let reference = known ?? SIMD3(median(inside.map { labs[$0].x }), median(inside.map { labs[$0].y }),
+                                       median(inside.map { labs[$0].z }))
         var out = [UInt8](repeating: 0, count: hard.count)
         for i in inside {
             let lab = labs[i]
-            let colour = 1 - smoothstep(0.03, 0.06, hypot(lab.y - reference.y, lab.z - reference.z))
-            let lightness = 1 - smoothstep(0.15, 0.3, abs(lab.x - reference.x))
+            let colour = 1 - smoothstep(0.03 * tolerance, 0.06 * tolerance, hypot(lab.y - reference.y, lab.z - reference.z))
+            let lightness = 1 - smoothstep(0.15 * tolerance, 0.3 * tolerance, abs(lab.x - reference.x))
             out[i] = UInt8((255 * colour * lightness).rounded())
         }
         return out
@@ -249,6 +251,12 @@ public enum PortraitRetouch {
         guard target != current else { return nil }
         let goal = working.fromXYZ(OKLab.toXYZ(OKLab.fromLCH(target)))
         guard goal.min() > 0 else { return nil }
+        return solveGains(skinMean: skinMean, transform: transform, goal: goal)
+    }
+
+    /// 迭代求增益，讓 `skinMean × g` 經過 `transform` 後落在 `goal`（working 線性 RGB）。
+    private static func solveGains(skinMean: SIMD3<Double>, transform: SceneTransform,
+                                   goal: SIMD3<Double>) -> SIMD3<Double>? {
         var g = SIMD3<Double>(1, 1, 1)
         // transform 接近逐通道縮放，用比例迭代幾次就收斂。
         for _ in 0..<8 {
@@ -283,6 +291,94 @@ public enum PortraitRetouch {
         return corrected.applyingFilter("CIBlendWithMask", parameters: [
             kCIInputBackgroundImageKey: image, kCIInputMaskImageKey: mask,
         ]).cropped(to: image.extent)
+    }
+
+    /// 冷暖 1 單位對應的 OKLab b 軸位移。
+    private static let warmthStep = 0.03
+
+    /// 膚色微調（M3）：每張臉各自量膚色，轉成調整後的目標色再求增益，只在臉的遮罩套用。
+    /// `range` 大於 0 時，遮罩再加上延伸區域內通過色域閘門的像素（頸部、手臂）。
+    /// 沒有臉、或四項調整與總強度都不作用時，原樣回傳。
+    static func applyFineTune(_ image: CIImage, faces: [(mask: CIImage, bounds: CGRect)],
+                              settings: SkinToneFineTune, transform: SceneTransform, context: CIContext) -> CIImage {
+        let s = settings.clamped
+        guard s.isActive else { return image }
+        var result = image
+        for face in faces {
+            let region = face.bounds.intersection(image.extent)
+            guard !region.isEmpty,
+                  let skin = skinMean(image.cropped(to: region), mask: face.mask.cropped(to: region), context: context),
+                  let g = fineTuneGains(skinMean: skin, transform: transform, settings: s) else { continue }
+            var mask = face.mask
+            if s.range > 0,
+               let gate = fineTuneGate(image, region: fineTuneRegion(bounds: face.bounds, range: s.range, within: image.extent),
+                                       protecting: face.bounds, reference: skin, range: s.range, context: context) {
+                mask = gate.applyingFilter("CIMaximumCompositing", parameters: [
+                    kCIInputBackgroundImageKey: face.mask,
+                ]).cropped(to: image.extent)
+            }
+            // 總強度把增益拉向 1，等同把遮罩乘上 amount。
+            let strength = SIMD3(repeating: 1) + (g - SIMD3(repeating: 1)) * s.amount
+            result = applyGains(strength, mask: mask, to: result)
+        }
+        return result
+    }
+
+    /// 膚色微調的增益：量到的膚色先乘上 2^EV，再平移色相、調彩度、加冷暖，最後解出 RGB 增益。
+    static func fineTuneGains(skinMean: SIMD3<Double>, transform: SceneTransform,
+                              settings s: SkinToneFineTune) -> SIMD3<Double>? {
+        let working = RGBColorSpace.workingRec2020
+        let current = transform.apply(skinMean) * exp2(s.lightness)
+        var lab = OKLab.fromXYZ(working.toXYZ(current))
+        lab.z += s.warmth * warmthStep
+        let chroma = hypot(lab.y, lab.z) * max(1 + s.chroma, 0)
+        let hue = atan2(lab.z, lab.y) + s.hue * .pi / 180
+        let goalLab = SIMD3(lab.x, chroma * cos(hue), chroma * sin(hue))
+        let goal = working.fromXYZ(OKLab.toXYZ(goalLab))
+        guard goal.min() > 0 else { return nil }
+        return solveGains(skinMean: skinMean, transform: transform, goal: goal)
+    }
+
+    /// 範圍延伸的區域：臉框左右各加 `range × 寬 / 2`，往下加 `range × 高`，涵蓋頸部與手臂。
+    static func fineTuneRegion(bounds: CGRect, range: Double, within extent: CGRect) -> CGRect {
+        let dx = bounds.width * 0.5 * range, dy = bounds.height * range
+        return CGRect(x: bounds.minX - dx, y: bounds.minY - dy,
+                      width: bounds.width + 2 * dx, height: bounds.height + dy)
+            .intersection(extent)
+    }
+
+    /// 延伸區域內，和臉部膚色接近的像素（閘門寬度隨 `range` 放寬）。區域外為 0；失敗時回傳 nil。
+    /// 臉框（`faceBounds`）內的五官與皮膚由原遮罩決定，這裡只往框外延伸，邊緣柔化避免接縫。
+    static func fineTuneGate(_ image: CIImage, region: CGRect, protecting faceBounds: CGRect,
+                             reference skin: SIMD3<Double>, range: Double, context: CIContext) -> CIImage? {
+        guard !region.isEmpty else { return nil }
+        let scale = min(1, 256 / max(region.width, region.height))
+        let width = max(1, Int(ceil(region.width * scale))), height = max(1, Int(ceil(region.height * scale)))
+        let small = image.cropped(to: region)
+            .transformed(by: CGAffineTransform(translationX: -region.minX, y: -region.minY))
+            .transformed(by: CGAffineTransform(scaleX: scale, y: scale), highQualityDownsample: true)
+        guard let cgImage = context.createCGImage(small, from: CGRect(x: 0, y: 0, width: width, height: height),
+                                                  format: .RGBA8, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)),
+              let data = cgImage.dataProvider?.data as Data? else { return nil }
+        let reference = OKLab.fromXYZ(RGBColorSpace.workingRec2020.toXYZ(skin))
+        var gated = skinGate([UInt8](repeating: 255, count: width * height), rgba: data,
+                             bytesPerRow: cgImage.bytesPerRow, width: width, height: height,
+                             known: reference, tolerance: 1 + range)
+        // 小圖第 0 列是最上方，與 `analyze` 的座標約定相同。離臉框越遠權重越高，臉框內為 0。
+        let minX = Double(faceBounds.minX), maxX = Double(faceBounds.maxX)
+        let minY = Double(faceBounds.minY), maxY = Double(faceBounds.maxY)
+        let ramp = max(Double(faceBounds.width) * 0.04, 1), pixelScale = Double(scale)
+        for row in 0..<height {
+            let y = Double(region.minY) + (Double(height - row) - 0.5) / pixelScale
+            for x in 0..<width {
+                let px = Double(region.minX) + (Double(x) + 0.5) / pixelScale
+                let outside = max(minX - px, px - maxX, minY - y, y - maxY, 0)
+                gated[row * width + x] = UInt8((Double(gated[row * width + x]) * smoothstep(0, ramp, outside)).rounded())
+            }
+        }
+        let raster = CIImage(bitmapData: Data(gated), bytesPerRow: width, size: CGSize(width: width, height: height),
+                             format: .L8, colorSpace: nil)
+        return ExposureMetering.fit(raster, to: region)
     }
 
     // MARK: - 柔膚

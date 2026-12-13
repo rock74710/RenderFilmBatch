@@ -1,3 +1,23 @@
+# RenderFilm Batch 0.1.4
+
+- 大型資料夾改用共用檔案索引，加快切換預覽、清理縮圖及篩選曝光比對清單。
+- 可排除不想處理的照片，也可只處理選取的照片。
+- 新增膚色微調和預設選項。
+
+支援 Apple Silicon Mac，需 macOS 14 或更新版本。
+
+下載 `RenderFilmBatch-0.1.4.zip`。解壓縮後，將 App 拖入「應用程式」資料夾。
+
+## English
+
+- A shared file index speeds up preview navigation, thumbnail cleanup, and exposure matching list preparation in large folders.
+- Exclude photos from a batch or process only the selected photos.
+- Fine-tune skin tones with new controls and presets.
+
+Requires an Apple Silicon Mac running macOS 14 or later. Unzip `RenderFilmBatch-0.1.4.zip` and drag the app to Applications.
+
+---
+
 # RenderFilm Batch 0.1.2
 
 更新 RFCore，改善預覽回應、參考亮度匹配與鏡頭校正的資源使用。

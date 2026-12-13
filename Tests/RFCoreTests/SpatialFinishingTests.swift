@@ -39,7 +39,9 @@ final class SpatialFinishingTests: XCTestCase {
         p.spatial.sharpening.amount = 0.6
         p.spatial.texture = 0.25
         p.spatial.clarity = -0.5
-        p.spatial.glow.amount = 0.35
+        var glow = GlowLayer()
+        glow.amount = 0.35
+        p.spatial.glowLayers = [glow]
         p.spatial.dehaze = 0.7
         let data = try JSONEncoder().encode(p)
         let back = try JSONDecoder().decode(EditParameters.self, from: data)
@@ -66,7 +68,8 @@ final class SpatialFinishingTests: XCTestCase {
         p = SpatialFinishingParameters(); p.sharpening.amount = 0.1; cases.append(p)
         p = SpatialFinishingParameters(); p.texture = 0.1; cases.append(p)
         p = SpatialFinishingParameters(); p.clarity = 0.1; cases.append(p)
-        p = SpatialFinishingParameters(); p.glow.amount = 0.1; cases.append(p)
+        var glow = GlowLayer(); glow.amount = 0.1
+        p = SpatialFinishingParameters(); p.glowLayers = [glow]; cases.append(p)
         p = SpatialFinishingParameters(); p.dehaze = 0.1; cases.append(p)
         for c in cases { XCTAssertFalse(c.isNeutral) }
         XCTAssertEqual(cases.count, 7)
@@ -410,9 +413,11 @@ final class SpatialFinishingTests: XCTestCase {
             return sqrt(dx * dx + dy * dy) < 6 ? 1.0 : 0.1
         }
         var p = SpatialFinishingParameters()
-        p.glow.amount = 1.0
-        p.glow.radius = 0.5
-        p.glow.threshold = 0.5
+        var glow = GlowLayer()
+        glow.amount = 1.0
+        glow.radius = 0.5
+        glow.threshold = 0.5
+        p.glowLayers = [glow]
         let out = try renderer.apply(p, to: source)
         XCTAssertGreaterThan(pixel(out, 78, 64), 0.1 + 1e-3, "亮斑旁應被照亮")
         XCTAssertEqual(pixel(out, 4, 4), 0.1, accuracy: 5e-3, "遠處幾乎不受影響")

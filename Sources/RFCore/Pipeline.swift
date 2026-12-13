@@ -156,15 +156,16 @@ public final class RenderPipeline: @unchecked Sendable {
         // They share the pre-geometry coordinate system with the full-resolution export.
         image = try RetouchAssetStore.applying(parameters.retouch.applicable(to: parameters.optical), to: image, forRaw: decoded.url)
         let portrait = parameters.effective.portraitRetouch
-        if portrait.skinToneLevel > 0 || portrait.skinSmoothingLevel > 0 {
-            guard let analysis = analysisReuseCache.portraitAnalysis(
-                image: decoded.image, sourceURL: decoded.url,
-                decoderVersion: decoded.metadata.decoderVersion,
-                exposureEV: parameters.layerA.exposureEV, context: gpu.ciContext) else {
-                throw PortraitPipelineFailure.noFace
-            }
+        let fineTune = portrait.skinToneFineTune
+        let autoPortrait = portrait.skinToneLevel > 0 || portrait.skinSmoothingLevel > 0
+        // 只開膚色微調時，偵測不到臉照常輸出（INV-B）；自動膚色與柔膚仍要求有臉。
+        if autoPortrait || fineTune.isActive,
+           let analysis = analysisReuseCache.portraitAnalysis(
+               image: decoded.image, sourceURL: decoded.url,
+               decoderVersion: decoded.metadata.decoderVersion,
+               exposureEV: parameters.layerA.exposureEV, context: gpu.ciContext) {
             let mask = analysis.mask(fittedTo: image.extent)
-            if portrait.skinToneLevel > 0 {
+            if portrait.skinToneLevel > 0 || fineTune.isActive {
                 let portraitAutoWhiteBalanceGains: SIMD3<Double>?
                 if let autoWhiteBalanceGains {
                     portraitAutoWhiteBalanceGains = autoWhiteBalanceGains
@@ -177,17 +178,27 @@ public final class RenderPipeline: @unchecked Sendable {
                 } else {
                     portraitAutoWhiteBalanceGains = nil
                 }
-                image = PortraitRetouch.correctTone(
-                    image, faces: analysis.faces(fittedTo: image.extent),
-                    transform: Self.sceneTransform(for: parameters, metadata: decoded.metadata,
-                                                    autoWhiteBalanceGains: portraitAutoWhiteBalanceGains),
-                    level: portrait.skinToneLevel, context: gpu.ciContext)
+                let portraitTransform = Self.sceneTransform(for: parameters, metadata: decoded.metadata,
+                                                            autoWhiteBalanceGains: portraitAutoWhiteBalanceGains)
+                let faces = analysis.faces(fittedTo: image.extent)
+                if portrait.skinToneLevel > 0 {
+                    image = PortraitRetouch.correctTone(
+                        image, faces: faces, transform: portraitTransform,
+                        level: portrait.skinToneLevel, context: gpu.ciContext)
+                }
+                // 膚色微調在自動校正之後、柔膚之前（INV-E）。
+                if fineTune.isActive {
+                    image = PortraitRetouch.applyFineTune(
+                        image, faces: faces, settings: fineTune, transform: portraitTransform, context: gpu.ciContext)
+                }
             }
             if portrait.skinSmoothingLevel > 0 {
                 image = PortraitRetouch.smooth(image, mask: mask,
                     faceWidth: analysis.faceWidth(in: image.extent), level: portrait.skinSmoothingLevel)
             }
             image = image.cropped(to: image.extent)
+        } else if autoPortrait {
+            throw PortraitPipelineFailure.noFace
         }
         // 幾何在縮圖之後套用；角度與比例不受縮放影響，預覽與輸出一致。
         image = parameters.optical.geometry.apply(to: image, includeUserCrop: !cropPreview)

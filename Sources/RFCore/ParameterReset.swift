@@ -37,6 +37,7 @@ extension EditParameters {
         } else {
             p.portraitRetouch.skinToneLevel = min(max(portraitRetouch.skinToneLevel, 0), 10)
             p.portraitRetouch.skinSmoothingLevel = min(max(portraitRetouch.skinSmoothingLevel, 0), 10)
+            p.portraitRetouch.skinToneFineTune = portraitRetouch.skinToneFineTune.clamped
         }
         return p
     }

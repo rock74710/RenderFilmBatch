@@ -46,7 +46,9 @@ final class RegionRenderTests: XCTestCase {
         p.clarity = -0.6
         p.texture = 0.3
         p.sharpening.amount = 0.5
-        p.glow.amount = 0.5
+        var glow = GlowLayer()
+        glow.amount = 0.5
+        p.glowLayers = [glow]
         p.vignette.amount = 0.6
         p.grain.amount = 0.5
         return p
@@ -101,6 +103,71 @@ final class RegionRenderTests: XCTestCase {
         }
         XCTAssertLessThanOrEqual(maximum, 2, "zone-only clarity region maximum")
         XCTAssertLessThanOrEqual(total / Float(a.count / 4 * 3), 0.1, "zone-only clarity region mean")
+    }
+
+    /// 局部渲染（含邊界）必須等於整張渲染後裁出同一塊；每種光效風格都要成立（INV-3）。
+    private func assertLocalMatchesFull(_ p: SpatialFinishingParameters, label: String) throws {
+        let source = pattern(width: 512, height: 384)
+        let extent = source.extent
+        let full = try renderer.apply(p, to: source)
+        let margin = renderer.sampleMargin(p, extent: extent)
+        // 先確認這組參數真的改變了畫面，否則「局部＝整張」只是空泛地成立。
+        let before = pixels(source, extent), after = pixels(full, extent)
+        var changed: Float = 0
+        for i in before.indices where i % 4 != 3 { changed = max(changed, abs(before[i] - after[i])) }
+        XCTAssertGreaterThan(changed, 0.01, "\(label) 應真的改變畫面")
+        XCTAssertGreaterThan(margin, 0, label)
+        for region in [CGRect(x: 300, y: 140, width: 120, height: 90),
+                       CGRect(x: 0, y: 0, width: 100, height: 80),
+                       CGRect(x: 412, y: 304, width: 100, height: 80)] {
+            let work = region.insetBy(dx: -margin, dy: -margin).intersection(extent).integral
+            let partial = try renderer.apply(p, to: source.cropped(to: work), globalExtent: extent)
+            let a = pixels(full, region), b = pixels(partial, region)
+            var maximum: Float = 0, total: Float = 0, overOne = 0
+            for i in a.indices where i % 4 != 3 {
+                let d = abs(a[i] - b[i]) * 255
+                maximum = max(maximum, d); total += d
+                if d > 1 { overOne += 1 }
+            }
+            let count = Float(a.count / 4 * 3)
+            XCTAssertLessThanOrEqual(maximum, 2, "\(label) region \(region) max")
+            XCTAssertLessThanOrEqual(total / count, 0.1, "\(label) region \(region) mean")
+            XCTAssertLessThanOrEqual(Float(overOne) / count, 0.001, "\(label) region \(region) >1/255 share")
+        }
+    }
+
+    func testEveryGlowStyleMatchesCroppedFullRender() throws {
+        for style in GlowLayer.Style.allCases {
+            var layer = GlowLayer()
+            layer.style = style
+            layer.amount = 0.6
+            layer.radius = 0.6
+            layer.threshold = 0.5
+            layer.tintHue = 210
+            layer.tintAmount = 0.8
+            layer.angle = 35
+            layer.length = 0.5
+            layer.streakCount = 3
+            layer.liftBlacks = 0.4
+            var p = SpatialFinishingParameters()
+            p.glowLayers = [layer]
+            try assertLocalMatchesFull(p, label: "\(style)")
+        }
+    }
+
+    func testStackedGlowLayersMatchCroppedFullRender() throws {
+        var p = SpatialFinishingParameters()
+        p.glowLayers = [GlowLayer.Style.bloom, .halation, .motion, .streak].map { style in
+            var layer = GlowLayer()
+            layer.style = style
+            layer.amount = 0.5
+            layer.threshold = 0.5
+            layer.length = 0.6
+            layer.angle = 20
+            layer.streakCount = 4
+            return layer
+        }
+        try assertLocalMatchesFull(p, label: "stacked")
     }
 
     func testPointwiseEffectsNeedNoMarginAndBlurEffectsScaleWithTheImage() {

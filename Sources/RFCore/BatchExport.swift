@@ -70,6 +70,8 @@ public struct BatchExportSettings: Sendable {
     public var skinToneLevel = 0
     /// 自動柔膚強度：0 關閉，1–10 越高斑駁削得越多，毛孔紋理保留。
     public var skinSmoothingLevel = 0
+    /// 膚色微調；`enabled` 關閉時不作用。
+    public var skinToneFineTune = SkinToneFineTune()
 
     public init() {}
 
@@ -468,18 +470,26 @@ public struct BatchExporter: Sendable {
                     lensResolution: sceneLinear.lensResolution, scale: sceneLinear.scale)
             }
             // 臉在全解析度上找，預覽與輸出用同一份遮罩；要在拉直之前做，遮罩座標才對得上。
-            if settings.skinToneLevel > 0 || settings.skinSmoothingLevel > 0,
+            if settings.skinToneLevel > 0 || settings.skinSmoothingLevel > 0 || settings.skinToneFineTune.isActive,
                let portrait = PortraitRetouch.analyze(decoded.image, exposureEV: parameters.layerA.exposureEV,
                                                       context: context) {
                 var image = sceneLinear.image
                 let mask = portrait.mask(fittedTo: image.extent)
                 // 每張臉各自量、各自修正：合照裡每個人的光線可能不同（窗邊、燈下）。
-                if settings.skinToneLevel > 0 {
-                    image = PortraitRetouch.correctTone(
-                        image, faces: portrait.faces(fittedTo: image.extent),
-                        transform: RenderPipeline.sceneTransform(for: parameters, metadata: sceneLinear.metadata,
-                                                                 autoWhiteBalanceGains: autoWhiteBalanceGains),
-                        level: settings.skinToneLevel, context: context)
+                if settings.skinToneLevel > 0 || settings.skinToneFineTune.isActive {
+                    let transform = RenderPipeline.sceneTransform(for: parameters, metadata: sceneLinear.metadata,
+                                                                  autoWhiteBalanceGains: autoWhiteBalanceGains)
+                    if settings.skinToneLevel > 0 {
+                        image = PortraitRetouch.correctTone(
+                            image, faces: portrait.faces(fittedTo: image.extent), transform: transform,
+                            level: settings.skinToneLevel, context: context)
+                    }
+                    // 膚色微調在自動校正之後、柔膚之前（INV-E）。
+                    if settings.skinToneFineTune.isActive {
+                        image = PortraitRetouch.applyFineTune(
+                            image, faces: portrait.faces(fittedTo: image.extent), settings: settings.skinToneFineTune,
+                            transform: transform, context: context)
+                    }
                 }
                 image = PortraitRetouch.smooth(image, mask: mask, faceWidth: portrait.faceWidth(in: image.extent),
                                                level: settings.skinSmoothingLevel)
@@ -611,7 +621,7 @@ public struct BatchExporter: Sendable {
                 parameters.layerA.whiteBalance.select(preset)
             }
 
-            if settings.skinToneLevel > 0 || settings.skinSmoothingLevel > 0,
+            if settings.skinToneLevel > 0 || settings.skinSmoothingLevel > 0 || settings.skinToneFineTune.isActive,
                let portrait = PortraitRetouch.analyze(sourceImage, exposureEV: parameters.layerA.exposureEV,
                                                       context: context) {
                 var image = sourceImage
@@ -619,12 +629,20 @@ public struct BatchExporter: Sendable {
                 var transformMetadata = decoded.metadata
                 transformMetadata.neutralTemperature = transformMetadata.neutralTemperature ?? 6500
                 transformMetadata.neutralTint = transformMetadata.neutralTint ?? 0
-                if settings.skinToneLevel > 0 {
-                    image = PortraitRetouch.correctTone(
-                        image, faces: portrait.faces(fittedTo: image.extent),
-                        transform: RenderPipeline.sceneTransform(for: parameters, metadata: transformMetadata,
-                                                                 autoWhiteBalanceGains: autoWhiteBalanceGains),
-                        level: settings.skinToneLevel, context: context)
+                if settings.skinToneLevel > 0 || settings.skinToneFineTune.isActive {
+                    let transform = RenderPipeline.sceneTransform(for: parameters, metadata: transformMetadata,
+                                                                  autoWhiteBalanceGains: autoWhiteBalanceGains)
+                    if settings.skinToneLevel > 0 {
+                        image = PortraitRetouch.correctTone(
+                            image, faces: portrait.faces(fittedTo: image.extent), transform: transform,
+                            level: settings.skinToneLevel, context: context)
+                    }
+                    // 膚色微調在自動校正之後、柔膚之前（INV-E）。
+                    if settings.skinToneFineTune.isActive {
+                        image = PortraitRetouch.applyFineTune(
+                            image, faces: portrait.faces(fittedTo: image.extent), settings: settings.skinToneFineTune,
+                            transform: transform, context: context)
+                    }
                 }
                 if settings.skinSmoothingLevel > 0 {
                     image = PortraitRetouch.smooth(image, mask: mask,
@@ -877,22 +895,7 @@ public struct BatchExporter: Sendable {
                         maxDimension: Int) async throws -> (image: CGImage, result: BatchExportResult) {
         let performanceInterval = RFPerformance.begin("Preview")
         defer { RFPerformance.end("Preview", performanceInterval) }
-        // JPEG／HEIC 預覽只解出兩倍預覽尺寸，60MP 原圖不必整張解碼；最後一步仍由原本的
-        // 高品質縮小產生預覽，外觀才與全解碼一致。RAW 仍走全解析度。
-        let isProcessed = ProcessedImageDecoder.isSupported(rawURL)
-        let decodeLimit = maxDimension > 0 ? maxDimension * 2 : nil
-        let decoded = try previewSourceCache.source(
-            for: rawURL, noiseReduction: settings.noiseReduction,
-            maxPixelSize: isProcessed ? decodeLimit : nil
-        ) {
-            if isProcessed {
-                return .processed(try ProcessedImageDecoder().decode(url: rawURL,
-                                                                      context: pipeline.gpu.ciContext,
-                                                                      maxPixelSize: decodeLimit))
-            }
-            return .raw(try pipeline.decoder.decode(url: rawURL,
-                                                    luminanceNoiseReduction: settings.noiseReduction))
-        }
+        let decoded = try previewSource(rawURL: rawURL, settings: settings, maxDimension: maxDimension)
         try Task.checkCancellation()
         switch decoded {
         case .processed(let imageSource):
@@ -928,6 +931,33 @@ public struct BatchExporter: Sendable {
                 }
                 return (image, result(prepared, outputURL: rawURL, superResolved: false))
             }
+        }
+    }
+
+    /// 只解碼並放進預覽快取，不準備、不渲染。之後用同一個 maxDimension 呼叫 `preview()` 會命中快取。
+    public func prefetchPreviewSource(rawURL: URL, settings: BatchExportSettings,
+                                      maxDimension: Int) async throws {
+        _ = try previewSource(rawURL: rawURL, settings: settings, maxDimension: maxDimension)
+    }
+
+    /// 預覽用的解碼來源；`preview()` 與預取共用同一段，快取鍵因此一定相同。
+    private func previewSource(rawURL: URL, settings: BatchExportSettings,
+                               maxDimension: Int) throws -> BatchPreviewSource {
+        // JPEG／HEIC 預覽只解出兩倍預覽尺寸，60MP 原圖不必整張解碼；最後一步仍由原本的
+        // 高品質縮小產生預覽，外觀才與全解碼一致。RAW 仍走全解析度。
+        let isProcessed = ProcessedImageDecoder.isSupported(rawURL)
+        let decodeLimit = maxDimension > 0 ? maxDimension * 2 : nil
+        return try previewSourceCache.source(
+            for: rawURL, noiseReduction: settings.noiseReduction,
+            maxPixelSize: isProcessed ? decodeLimit : nil
+        ) {
+            if isProcessed {
+                return .processed(try ProcessedImageDecoder().decode(url: rawURL,
+                                                                      context: pipeline.gpu.ciContext,
+                                                                      maxPixelSize: decodeLimit))
+            }
+            return .raw(try pipeline.decoder.decode(url: rawURL,
+                                                    luminanceNoiseReduction: settings.noiseReduction))
         }
     }
 

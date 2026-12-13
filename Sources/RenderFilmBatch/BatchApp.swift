@@ -24,6 +24,9 @@ private final class BatchAppDelegate: NSObject, NSApplicationDelegate {
 
 private struct BatchView: View {
     @ObservedObject var model: BatchModel
+    /// 顯影動畫開關，預設開啟。放在 AppStorage 而非 `Preferences`：改它不會重產預覽，也不會讓進行中的亮度匹配失效。
+    @AppStorage("BatchDevelopAnimation") private var developAnimation = true
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         VStack(spacing: 12) {
@@ -33,7 +36,7 @@ private struct BatchView: View {
                     .glassPanel(cornerRadius: 26)
                 VStack(spacing: 12) {
                     previewPanel.glassPanel(cornerRadius: 26)
-                    FilmstripView(model: model)
+                    FilmstripView(model: model, animates: developAnimation && !reduceMotion)
                         .frame(height: 124)
                         .glassPanel(cornerRadius: 22)
                 }
@@ -60,6 +63,15 @@ private struct BatchView: View {
                    in: Double(PortraitRetouch.levels.lowerBound)...Double(PortraitRetouch.levels.upperBound),
                    step: 1)
             Text("\(level.wrappedValue)").monospacedDigit().frame(width: 30)
+        }
+    }
+
+    /// 膚色微調的一列數值，版面與 `levelRow` 相同，數值顯示到小數兩位。
+    private func fineTuneRow(_ title: String, _ value: Binding<Double>, in range: ClosedRange<Double>) -> some View {
+        LabeledRow(title) {
+            Slider(value: value, in: range)
+                .accessibilityLabel(title)
+            Text(String(format: "%.2f", value.wrappedValue)).monospacedDigit().frame(width: 44)
         }
     }
 
@@ -140,6 +152,26 @@ private struct BatchView: View {
                 EmptyView()
             } content: {
                 levelRow($model.prefs.skinSmoothingLevel)
+            }
+            AdjustCard(name: String(localized: "膚色微調"), enabled: $model.prefs.skinToneFineTune.enabled) {
+                Menu {
+                    ForEach(SkinTonePreset.allCases, id: \.self) { preset in
+                        Button(preset.displayName) {
+                            model.prefs.skinToneFineTune = model.prefs.skinToneFineTune.applying(preset)
+                        }
+                    }
+                } label: {
+                    Text(String(localized: "預設"))
+                }
+                .accessibilityLabel(String(localized: "膚色微調預設"))
+                .frame(width: 100)
+            } content: {
+                fineTuneRow(String(localized: "色相"), $model.prefs.skinToneFineTune.hue, in: -15...15)
+                fineTuneRow(String(localized: "彩度"), $model.prefs.skinToneFineTune.chroma, in: -1...1)
+                fineTuneRow(String(localized: "明度"), $model.prefs.skinToneFineTune.lightness, in: -0.5...0.5)
+                fineTuneRow(String(localized: "冷暖"), $model.prefs.skinToneFineTune.warmth, in: -1...1)
+                fineTuneRow(String(localized: "範圍"), $model.prefs.skinToneFineTune.range, in: 0...1)
+                fineTuneRow(String(localized: "強度"), $model.prefs.skinToneFineTune.amount, in: 0...1)
             }
 
             SectionTitle(String(localized: "批次控制")).padding(.top, 8)
@@ -251,6 +283,7 @@ private struct BatchView: View {
     private var exposureCard: some View {
         let compensation = model.previewExposureCompensation
         let selectedCount = model.selectedFiles.filter { $0 != model.referenceFile }.count
+        let matchAllCount = model.filesToProcess.filter { $0 != model.referenceFile }.count
         let hasPreviewExposure = model.previewFile.map { model.exposures[$0] != nil } ?? false
         return Card {
             HStack {
@@ -282,10 +315,10 @@ private struct BatchView: View {
             HStack(spacing: 8) {
                 Button("匹配選取（\(selectedCount) 張）") { model.matchSelectedExposure() }
                     .disabled(model.isMatchingExposure || model.referenceFile == nil || selectedCount == 0)
-                Button("匹配全部（\(max(model.inputFiles.count - (model.referenceFile == nil ? 0 : 1), 0)) 張）") {
+                Button("匹配全部（\(matchAllCount) 張）") {
                     model.matchAllExposure()
                 }
-                .disabled(model.isMatchingExposure || model.referenceFile == nil || model.inputFiles.count < 2)
+                .disabled(model.isMatchingExposure || model.referenceFile == nil || matchAllCount == 0)
             }
             if model.isMatchingExposure {
                 HStack(spacing: 8) {
@@ -470,6 +503,15 @@ private struct BatchView: View {
     private var footer: some View {
         HStack(spacing: 16) {
             VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Button("全選") { model.selectAll() }
+                    Button("全不選") { model.deselectAll() }
+                    Button("反選") { model.invertSelection() }
+                    Text("已選 \(model.filesToProcess.count) / \(model.inputFiles.count) 張")
+                        .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                }
+                .controlSize(.small)
+                .disabled(!model.canChangeExclusions)
                 ProgressView(value: Double(model.completed), total: Double(max(model.total, 1)))
                 Text(model.status).font(.caption).foregroundStyle(.secondary)
                 if !model.rows.isEmpty {
@@ -485,12 +527,16 @@ private struct BatchView: View {
                     .frame(maxHeight: 110)
                 }
             }
+            Toggle("顯影動畫", isOn: $developAnimation)
+                .toggleStyle(.switch).controlSize(.small)
+                .disabled(reduceMotion)
+                .help("批次進行中顯示縮圖顯影與掃描光；系統開啟「減少動態效果」時一律關閉")
             Button("取消") { model.cancel() }
                 .disabled(!model.isRunning)
-            Button("開始批次處理") { model.start() }
+            Button("開始批次處理（\(model.filesToProcess.count) 張）") { model.start() }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
-                .disabled(model.isRunning || model.isMatchingExposure)
+                .disabled(model.isRunning || model.isMatchingExposure || model.filesToProcess.isEmpty)
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 16)

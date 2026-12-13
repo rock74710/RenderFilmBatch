@@ -16,12 +16,23 @@ public final class SpatialRenderer: @unchecked Sendable {
     private let detailOffsets: CIColorKernel
     private let glowMask: CIColorKernel
     private let glowAdd: CIColorKernel
+    private let glowTint: CIColorKernel
+    private let glowChannels: CIColorKernel
+    private let glowDiffuse: CIColorKernel
     private let vignette: CIColorKernel
     private let grain: CIColorKernel
     private let randomGrain: CIColorKernel
 
     /// Rec.2020 亮度權重，與 pipeline 其他地方一致。
     private static let luma = "vec3(0.2627, 0.6780, 0.0593)"
+
+    /// 光效半徑與長度的比例（相對短邊）。bloom 的 0.08 與改版前一致，改動會破壞 INV-1。
+    private static let glowRadiusScale = 0.08
+    private static let glowLengthScale = 0.1
+    /// halation 三通道的相對半徑：紅最寬、藍最窄。
+    private static let halationScales = (red: 1.6, green: 1.0, blue: 0.6)
+    /// diffusion 抬黑位的上限；黑位抬升 0…1 乘上這個值。
+    private static let liftCeiling = 0.05
 
     public init() throws {
         func kernel(_ source: String) throws -> CIColorKernel {
@@ -89,6 +100,30 @@ public final class SpatialRenderer: @unchecked Sendable {
         glowAdd = try kernel("""
         kernel vec4 glowAdd(__sample src, __sample glow, float amount) {
             return vec4(max(src.rgb, vec3(0.0)) + max(glow.rgb, vec3(0.0)) * amount, src.a);
+        }
+        """)
+
+        // 光效色調：每個像素乘上色調向量，濃度 0 時為白色，不改色。
+        glowTint = try kernel("""
+        kernel vec4 glowTint(__sample p, vec3 tint) {
+            return vec4(max(p.rgb, vec3(0.0)) * tint, p.a);
+        }
+        """)
+
+        // halation：紅、綠、藍各取自己半徑模糊後的那一個通道，再乘色調。
+        glowChannels = try kernel("""
+        kernel vec4 glowChannels(__sample r, __sample g, __sample b, vec3 tint) {
+            return vec4(vec3(max(r.r, 0.0), max(g.g, 0.0), max(b.b, 0.0)) * tint, 1.0);
+        }
+        """)
+
+        // diffusion：螢幕混合只作用在低於白的部分，HDR 高光不會被推超過峰值。
+        glowDiffuse = try kernel("""
+        kernel vec4 glowDiffuse(__sample src, __sample soft, float amount, float lift) {
+            vec3 c = max(src.rgb, vec3(0.0));
+            vec3 s = max(soft.rgb, vec3(0.0)) * amount;
+            vec3 screened = c + s * (1.0 - min(c, vec3(1.0)));
+            return vec4(screened * (1.0 - lift) + vec3(lift), src.a);
         }
         """)
 
@@ -168,8 +203,9 @@ public final class SpatialRenderer: @unchecked Sendable {
         if !parameters.sharpening.isNeutral {
             margin += support * short * 0.002 * (0.2 + 0.8 * clamp(parameters.sharpening.radius, 0, 1)) + 2
         }
-        if !parameters.glow.isNeutral {
-            margin += support * max(short * 0.08 * clamp(parameters.glow.radius, 0, 1), 1)
+        // 光效層串接渲染，每層的邊界直接相加（T-3）。
+        for layer in parameters.effectiveGlowLayers {
+            margin += glowMargin(layer, short: short, support: support)
         }
         return CGFloat(margin.rounded(.up) + 2)
     }
@@ -208,8 +244,8 @@ public final class SpatialRenderer: @unchecked Sendable {
         if !parameters.sharpening.isNeutral {
             out = applySharpening(parameters.sharpening, to: out, extent: extent, short: short)
         }
-        if !parameters.glow.isNeutral {
-            out = try applyGlow(parameters.glow, to: out, extent: extent, short: short)
+        for layer in parameters.effectiveGlowLayers {
+            out = try applyGlowLayer(layer, to: out, extent: extent, short: short)
         }
         if !parameters.vignette.isNeutral {
             out = try applyVignette(parameters.vignette, to: out, extent: extent)
@@ -279,19 +315,125 @@ public final class SpatialRenderer: @unchecked Sendable {
             .cropped(to: extent)
     }
 
-    private func applyGlow(_ p: GlowParameters, to image: CIImage,
-                           extent: CGRect, short: Double) throws -> CIImage {
-        guard let highlights = glowMask.apply(extent: extent,
-                                              arguments: [image, max(p.threshold, 0)]) else {
+    /// 光效層依風格分支。bloom 與改版前的 `applyGlow` 走同一條路徑，輸出逐像素相同（INV-1）。
+    private func applyGlowLayer(_ p: GlowLayer, to image: CIImage,
+                                extent: CGRect, short: Double) throws -> CIImage {
+        let amount = clamp(p.amount, 0, 1)
+        let radius = glowRadius(p, short: short)
+        switch p.style {
+        case .bloom:
+            let mask = try thresholdMask(image, threshold: p.threshold, extent: extent)
+            let spread = blur(mask.clampedToExtent(), radius: radius, extent: extent)
+            return try addGlow(spread, to: image, amount: amount, extent: extent)
+        case .halation:
+            let mask = try thresholdMask(image, threshold: p.threshold, extent: extent).clampedToExtent()
+            let scales = Self.halationScales
+            let red = blur(mask, radius: radius * scales.red, extent: extent)
+            let green = blur(mask, radius: radius * scales.green, extent: extent)
+            let blue = blur(mask, radius: radius * scales.blue, extent: extent)
+            guard let glow = glowChannels.apply(extent: extent, arguments: [
+                red, green, blue, Self.tint(hue: p.tintHue, amount: p.tintAmount),
+            ]) else { throw Failure.kernel }
+            return try addGlow(glow, to: image, amount: amount, extent: extent)
+        case .diffusion:
+            // 不用門檻：整張模糊後以螢幕混合疊回，再抬黑位。
+            let soft = blur(image.clampedToExtent(), radius: radius, extent: extent)
+            guard let out = glowDiffuse.apply(extent: extent, arguments: [
+                image, soft, amount, clamp(p.liftBlacks, 0, 1) * Self.liftCeiling,
+            ]) else { throw Failure.kernel }
+            return out.cropped(to: extent)
+        case .motion:
+            let mask = try thresholdMask(image, threshold: p.threshold, extent: extent)
+            let spread = motionBlur(mask, length: glowLength(p, short: short), angle: p.angle, extent: extent)
+            return try addGlow(spread, to: image, amount: amount, extent: extent)
+        case .streak:
+            let mask = try thresholdMask(image, threshold: p.threshold, extent: extent)
+            let count = min(max(p.streakCount, 2), 8)
+            let length = glowLength(p, short: short)
+            // N 道從 θ 起算、每 180°/N 一道，彼此對稱。
+            var total = motionBlur(mask, length: length, angle: p.angle, extent: extent)
+            for k in 1..<count {
+                let streak = motionBlur(mask, length: length,
+                                        angle: p.angle + 180 * Double(k) / Double(count), extent: extent)
+                total = total.applyingFilter("CIAdditionCompositing",
+                                             parameters: [kCIInputBackgroundImageKey: streak])
+            }
+            // 每道分到 1/N，總強度不隨道數變；全部道數共用一個色調。
+            guard let glow = glowTint.apply(extent: extent, arguments: [
+                total.cropped(to: extent),
+                Self.tint(hue: p.tintHue, amount: p.tintAmount, scale: 1 / Double(count)),
+            ]) else { throw Failure.kernel }
+            return try addGlow(glow, to: image, amount: amount, extent: extent)
+        }
+    }
+
+    /// 單層光效需要的邊界（像素）。模糊類看半徑；方向性模糊看長度，不看半徑（T-3）。
+    /// `CIMotionBlur` 的權重近似高斯、σ 約等於 inputRadius，所以支援範圍與高斯模糊相同，取 support 倍。
+    private func glowMargin(_ p: GlowLayer, short: Double, support: Double) -> Double {
+        switch p.style {
+        case .bloom, .diffusion: return support * glowRadius(p, short: short)
+        case .halation: return support * glowRadius(p, short: short) * Self.halationScales.red
+        case .motion, .streak: return support * glowLength(p, short: short)
+        }
+    }
+
+    /// 擴散半徑：0…1 對應短邊的 0…8%，至少 1 像素（與改版前的 bloom 相同）。
+    private func glowRadius(_ p: GlowLayer, short: Double) -> Double {
+        max(short * Self.glowRadiusScale * clamp(p.radius, 0, 1), 1)
+    }
+
+    /// 方向性光效的長度：0…1 對應短邊的 0…10%。
+    private func glowLength(_ p: GlowLayer, short: Double) -> Double {
+        short * Self.glowLengthScale * clamp(p.length, 0, 1)
+    }
+
+    /// 只取超過門檻的高光，保留原本的顏色比例。
+    private func thresholdMask(_ image: CIImage, threshold: Double, extent: CGRect) throws -> CIImage {
+        guard let out = glowMask.apply(extent: extent, arguments: [image, max(threshold, 0)]) else {
             throw Failure.kernel
         }
-        let spread = blur(highlights.clampedToExtent(),
-                          radius: max(short * 0.08 * clamp(p.radius, 0, 1), 1), extent: extent)
-        guard let out = glowAdd.apply(extent: extent,
-                                      arguments: [image, spread, clamp(p.amount, 0, 1)]) else {
+        return out
+    }
+
+    private func addGlow(_ glow: CIImage, to image: CIImage, amount: Double, extent: CGRect) throws -> CIImage {
+        guard let out = glowAdd.apply(extent: extent, arguments: [image, glow, amount]) else {
             throw Failure.kernel
         }
         return out.cropped(to: extent)
+    }
+
+    /// 方向性模糊（CIMotionBlur）。角度以度計，0 為水平。
+    private func motionBlur(_ image: CIImage, length: Double, angle: Double, extent: CGRect) -> CIImage {
+        guard length > 0.01 else { return image.cropped(to: extent) }
+        return image.clampedToExtent()
+            .applyingFilter("CIMotionBlur", parameters: [
+                kCIInputRadiusKey: length,
+                kCIInputAngleKey: angle * Double.pi / 180,
+            ])
+            .cropped(to: extent)
+    }
+
+    /// 色相與濃度換成 RGB 乘數：濃度 0 為白色（不改色），濃度 1 為該色相的純色。
+    /// `scale` 讓 streak 把總強度平分給各道。
+    private static func tint(hue: Double, amount: Double, scale: Double = 1) -> CIVector {
+        let pure = pureHue(hue)
+        let t = min(max(amount, 0), 1)
+        func mix(_ c: Double) -> Double { (1 + (c - 1) * t) * scale }
+        return CIVector(x: mix(pure.r), y: mix(pure.g), z: mix(pure.b))
+    }
+
+    /// 色相（度）對應的純色，飽和度與明度皆為 1。
+    private static func pureHue(_ degrees: Double) -> (r: Double, g: Double, b: Double) {
+        let h = (degrees.truncatingRemainder(dividingBy: 360) + 360).truncatingRemainder(dividingBy: 360) / 60
+        let x = 1 - abs(h.truncatingRemainder(dividingBy: 2) - 1)
+        switch Int(h) {
+        case 0: return (1, x, 0)
+        case 1: return (x, 1, 0)
+        case 2: return (0, 1, x)
+        case 3: return (0, x, 1)
+        case 4: return (x, 0, 1)
+        default: return (1, 0, x)
+        }
     }
 
     private func applyVignette(_ p: VignetteParameters, to image: CIImage,

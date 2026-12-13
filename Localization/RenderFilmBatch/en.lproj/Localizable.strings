@@ -125,3 +125,5 @@
 "（預覽以 SDR 顯示）" = " (preview shown in SDR)";
 "，天空 %+.2f" = ", sky %+.2f";
 "，預估剩餘 %@" = ", about %@ remaining";
+"顯影動畫" = "Develop Animation";
+"批次進行中顯示縮圖顯影與掃描光；系統開啟「減少動態效果」時一律關閉" = "Show thumbnail development and a scan light during a batch. Always off when Reduce Motion is on.";

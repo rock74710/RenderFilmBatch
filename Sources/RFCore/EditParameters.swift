@@ -753,11 +753,11 @@ public struct SharpeningParameters: Codable, Equatable, Sendable {
     public var isNeutral: Bool { amount == 0 }
 }
 
-/// 光暈：把超過門檻的高光糊開後疊回畫面。
+/// 舊版單一光暈（sidecar 的 `glow` 欄位）。讀檔時轉成一層 bloom；寫檔時由第一層有效的 bloom 投影回來。
 public struct GlowParameters: Codable, Equatable, Sendable {
     /// 強度 0…1。
     public var amount: Double = 0
-    /// 擴散半徑 0…1，對應短邊的 0…6%。
+    /// 擴散半徑 0…1，對應短邊的 0…8%。
     public var radius: Double = 0.4
     /// 觸發門檻，低於此亮度的像素不產生光暈。
     public var threshold: Double = 0.75
@@ -765,6 +765,71 @@ public struct GlowParameters: Codable, Equatable, Sendable {
     public init() {}
 
     public var isNeutral: Bool { amount == 0 }
+}
+
+/// 一層光效。多層依序疊加，有效層數上限見 `SpatialFinishingParameters.glowLayerLimit`。
+public struct GlowLayer: Codable, Equatable, Sendable {
+    public enum Style: String, Codable, CaseIterable, Sendable {
+        case bloom, halation, diffusion, motion, streak
+
+        /// 與提案一致的英文名稱，面板的層標題與風格鈕共用。
+        public var displayName: String {
+            switch self {
+            case .bloom: "Bloom"
+            case .halation: "Halation"
+            case .diffusion: "Diffusion"
+            case .motion: "Motion"
+            case .streak: "Streak"
+            }
+        }
+    }
+
+    /// 關掉時不渲染，數值保留。
+    public var enabled = true
+    public var style: Style = .bloom
+    /// 強度 0…1。0 表示不作用。
+    public var amount: Double = 0
+    /// 擴散 0…1，對應短邊的 0…8%（bloom、halation、diffusion）。
+    public var radius: Double = 0.4
+    /// 門檻 0…1，只有高於此亮度的部分會發光（diffusion 不用）。
+    public var threshold: Double = 0.75
+    /// 色相（度），只用於 halation、streak 的色調。
+    public var tintHue: Double = 25
+    /// 色調濃度 0…1。0 為白色（不改色），1 為該色相的純色。
+    public var tintAmount: Double = 0
+    /// 方向（度），0 為水平（motion、streak）。
+    public var angle: Double = 0
+    /// 長度 0…1，對應短邊的 0…10%（motion、streak）。
+    public var length: Double = 0.3
+    /// 道數 2…8（streak）。
+    public var streakCount: Int = 2
+    /// 黑位抬升 0…1（diffusion）。
+    public var liftBlacks: Double = 0
+
+    public init() {}
+
+    public var isNeutral: Bool { !enabled || amount == 0 }
+
+    private enum CodingKeys: String, CodingKey {
+        case enabled, style, amount, radius, threshold, tintHue, tintAmount, angle, length, streakCount, liftBlacks
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        var v = GlowLayer()
+        v.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? v.enabled
+        v.style = try c.decodeIfPresent(Style.self, forKey: .style) ?? v.style
+        v.amount = try c.decodeIfPresent(Double.self, forKey: .amount) ?? v.amount
+        v.radius = try c.decodeIfPresent(Double.self, forKey: .radius) ?? v.radius
+        v.threshold = try c.decodeIfPresent(Double.self, forKey: .threshold) ?? v.threshold
+        v.tintHue = try c.decodeIfPresent(Double.self, forKey: .tintHue) ?? v.tintHue
+        v.tintAmount = try c.decodeIfPresent(Double.self, forKey: .tintAmount) ?? v.tintAmount
+        v.angle = try c.decodeIfPresent(Double.self, forKey: .angle) ?? v.angle
+        v.length = try c.decodeIfPresent(Double.self, forKey: .length) ?? v.length
+        v.streakCount = try c.decodeIfPresent(Int.self, forKey: .streakCount) ?? v.streakCount
+        v.liftBlacks = try c.decodeIfPresent(Double.self, forKey: .liftBlacks) ?? v.liftBlacks
+        self = v
+    }
 }
 
 /// 清晰度在暗部、中間調、亮部各自的作用比例 0…1。全為 1 時與不分區相同。
@@ -828,15 +893,60 @@ public struct SpatialFinishingParameters: Codable, Equatable, Sendable {
     /// 小半徑細節對比 −1…1。
     public var texture: Double = 0
     public var sharpening = SharpeningParameters()
-    public var glow = GlowParameters()
+    /// 光效層，依序疊加。渲染只看 `effectiveGlowLayers`。
+    public var glowLayers: [GlowLayer] = []
     public var vignette = VignetteParameters()
     public var grain = GrainParameters()
 
+    /// 有效光效層（已啟用、強度不為 0）的上限；超過的層不渲染。
+    public static let glowLayerLimit = 4
+
     public init() {}
+
+    /// 實際會渲染的光效層：排除中性層，依序取前 `glowLayerLimit` 層。
+    public var effectiveGlowLayers: [GlowLayer] {
+        Array(glowLayers.filter { !$0.isNeutral }.prefix(Self.glowLayerLimit))
+    }
+
+    /// 舊版 `glow` 欄位的相容橋接。讀取時取第一層有效的 bloom（沒有時為中性）；
+    /// 寫入時更新那一層，沒有就新增一層 bloom。渲染一律走 `glowLayers`。
+    public var glow: GlowParameters {
+        get {
+            var g = GlowParameters()
+            if let layer = glowLayers.first(where: { $0.style == .bloom && !$0.isNeutral }) {
+                g.amount = layer.amount
+                g.radius = layer.radius
+                g.threshold = layer.threshold
+            }
+            return g
+        }
+        set {
+            let index = glowLayers.firstIndex(where: { $0.style == .bloom && !$0.isNeutral })
+            var layer = index.map { glowLayers[$0] } ?? GlowLayer()
+            layer.style = .bloom
+            layer.enabled = true
+            layer.amount = newValue.amount
+            layer.radius = newValue.radius
+            layer.threshold = newValue.threshold
+            if let index {
+                glowLayers[index] = layer
+            } else if !layer.isNeutral {
+                // 有效層已達上限時，取代「最後一個會被渲染的層」（前 glowLayerLimit 個有效層的最後一個）。
+                // 取更後面的層會寫到渲染範圍之外，造成公開介面、實際渲染與舊格式投影三者不一致。
+                let effective = glowLayers.indices.filter { !glowLayers[$0].isNeutral }
+                if effective.count >= Self.glowLayerLimit,
+                   let last = effective.prefix(Self.glowLayerLimit).last {
+                    glowLayers[last] = layer
+                } else {
+                    glowLayers.append(layer)
+                }
+            }
+        }
+    }
 
     public var isNeutral: Bool {
         dehaze == 0 && !hasClarity && texture == 0
-            && sharpening.isNeutral && glow.isNeutral
+            && sharpening.isNeutral && effectiveGlowLayers.isEmpty
             && vignette.isNeutral && grain.isNeutral
     }
 
@@ -846,7 +956,7 @@ public struct SpatialFinishingParameters: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case enabled, dehaze, clarity, clarityTones, clarityOffsets, texture, sharpening, glow, vignette, grain
+        case enabled, dehaze, clarity, clarityTones, clarityOffsets, texture, sharpening, glow, glowLayers, vignette, grain
     }
 
     public init(from decoder: Decoder) throws {
@@ -859,10 +969,146 @@ public struct SpatialFinishingParameters: Codable, Equatable, Sendable {
         v.clarityOffsets = try c.decodeIfPresent(ClarityOffsets.self, forKey: .clarityOffsets)
         v.texture = try c.decodeIfPresent(Double.self, forKey: .texture) ?? v.texture
         v.sharpening = try c.decodeIfPresent(SharpeningParameters.self, forKey: .sharpening) ?? v.sharpening
-        v.glow = try c.decodeIfPresent(GlowParameters.self, forKey: .glow) ?? v.glow
+        v.glowLayers = try c.decodeIfPresent([GlowLayer].self, forKey: .glowLayers) ?? []
+        // 舊檔只有 `glow`：沒有光效層且舊值非中性時，轉成一層 bloom，數值一對一（INV-1）。
+        if v.glowLayers.isEmpty,
+           let legacy = try c.decodeIfPresent(GlowParameters.self, forKey: .glow), !legacy.isNeutral {
+            var layer = GlowLayer()
+            layer.amount = legacy.amount
+            layer.radius = legacy.radius
+            layer.threshold = legacy.threshold
+            v.glowLayers = [layer]
+        }
         v.vignette = try c.decodeIfPresent(VignetteParameters.self, forKey: .vignette) ?? v.vignette
         v.grain = try c.decodeIfPresent(GrainParameters.self, forKey: .grain) ?? v.grain
         self = v
+    }
+
+    /// 寫回時同時寫 `glowLayers` 與舊版 `glow`，舊版本才讀得到近似結果。
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(enabled, forKey: .enabled)
+        try c.encode(dehaze, forKey: .dehaze)
+        try c.encode(clarity, forKey: .clarity)
+        try c.encode(clarityTones, forKey: .clarityTones)
+        try c.encodeIfPresent(clarityOffsets, forKey: .clarityOffsets)
+        try c.encode(texture, forKey: .texture)
+        try c.encode(sharpening, forKey: .sharpening)
+        try c.encode(glow, forKey: .glow)
+        try c.encode(glowLayers, forKey: .glowLayers)
+        try c.encode(vignette, forKey: .vignette)
+        try c.encode(grain, forKey: .grain)
+    }
+}
+
+/// 光效預設：一組光效層。內容寫在 `Resources/GlowPresets.json`，不寫死在程式裡，載入方式與膠片風格相同。
+public struct GlowPreset: Codable, Identifiable, Equatable, Sendable {
+    public var id: String
+    public var name: String
+    public var layers: [GlowLayer]
+
+    /// 內建六組預設；缺檔或格式錯誤時直接中止。
+    public static let all: [GlowPreset] = {
+        guard let url = Bundle.module.url(forResource: "GlowPresets", withExtension: "json"),
+              let data = try? Data(contentsOf: url),
+              let file = try? JSONDecoder().decode(File.self, from: data) else {
+            preconditionFailure("RFCore GlowPresets.json is missing or invalid")
+        }
+        return file.presets
+    }()
+
+    private struct File: Decodable {
+        let presets: [GlowPreset]
+    }
+}
+
+/// 膚色微調（M3）：在自動膚色之後，沿用同一張皮膚遮罩做個人口味的微調，在柔膚之前套用。
+public struct SkinToneFineTune: Codable, Equatable, Sendable {
+    /// 區塊開關；關掉、或四項調整全為 0 時完全不作用。
+    public var enabled = false
+    /// 色相偏移（度），−15…+15。正值往黃，負值往紅。
+    public var hue: Double = 0
+    /// 彩度 −1…+1，以 `1 + chroma` 倍率套用。
+    public var chroma: Double = 0
+    /// 明度 −0.5…+0.5 EV。
+    public var lightness: Double = 0
+    /// 冷暖 −1…+1，沿 OKLab 藍黃軸平移，不動明度。
+    public var warmth: Double = 0
+    /// 皮膚色域閘門的寬度 0…1。0 只有臉，1 會延伸到頸部與手臂。
+    public var range: Double = 0.5
+    /// 總強度 0…1。
+    public var amount: Double = 1
+
+    public init() {}
+
+    /// 把每一項夾回上限；超出的值不得放寬幅度（色相 ±15°、明度 ±0.5 EV）。
+    public var clamped: SkinToneFineTune {
+        var v = self
+        v.hue = min(max(hue, -15), 15)
+        v.chroma = min(max(chroma, -1), 1)
+        v.lightness = min(max(lightness, -0.5), 0.5)
+        v.warmth = min(max(warmth, -1), 1)
+        v.range = min(max(range, 0), 1)
+        v.amount = min(max(amount, 0), 1)
+        return v
+    }
+
+    /// 開啟、總強度大於 0，且至少一項調整不為 0 時才需要量臉與套用。
+    public var isActive: Bool {
+        let s = clamped
+        return s.enabled && s.amount > 0 && (s.hue != 0 || s.chroma != 0 || s.lightness != 0 || s.warmth != 0)
+    }
+
+    /// 套用預設：只改四項調整量；開關、範圍與總強度維持使用者目前的值。
+    public func applying(_ preset: SkinTonePreset) -> SkinToneFineTune {
+        var v = self
+        let a = preset.adjustment
+        v.hue = a.hue
+        v.chroma = a.chroma
+        v.lightness = a.lightness
+        v.warmth = a.warmth
+        return v
+    }
+
+    private enum CodingKeys: String, CodingKey { case enabled, hue, chroma, lightness, warmth, range, amount }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        var v = SkinToneFineTune()
+        v.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? v.enabled
+        v.hue = try c.decodeIfPresent(Double.self, forKey: .hue) ?? v.hue
+        v.chroma = try c.decodeIfPresent(Double.self, forKey: .chroma) ?? v.chroma
+        v.lightness = try c.decodeIfPresent(Double.self, forKey: .lightness) ?? v.lightness
+        v.warmth = try c.decodeIfPresent(Double.self, forKey: .warmth) ?? v.warmth
+        v.range = try c.decodeIfPresent(Double.self, forKey: .range) ?? v.range
+        v.amount = try c.decodeIfPresent(Double.self, forKey: .amount) ?? v.amount
+        self = v
+    }
+}
+
+/// 膚色微調的五組預設（規格第 5 節）。數值直接寫在程式裡，不需要 JSON 資源。
+public enum SkinTonePreset: String, CaseIterable, Sendable {
+    case natural, warm, fair, clearJapanese, studioHealthy
+
+    public var displayName: String {
+        switch self {
+        case .natural: return String(localized: "自然", bundle: .module)
+        case .warm: return String(localized: "暖膚", bundle: .module)
+        case .fair: return String(localized: "白皙", bundle: .module)
+        case .clearJapanese: return String(localized: "日系通透", bundle: .module)
+        case .studioHealthy: return String(localized: "棚拍健康", bundle: .module)
+        }
+    }
+
+    /// 四項調整量：色相（度）、彩度、明度（EV）、冷暖。
+    public var adjustment: (hue: Double, chroma: Double, lightness: Double, warmth: Double) {
+        switch self {
+        case .natural: return (0, 0, 0, 0)
+        case .warm: return (0, 0.1, 0, 0.3)
+        case .fair: return (0, -0.15, 0.15, 0)
+        case .clearJapanese: return (3, -0.1, 0.2, 0)
+        case .studioHealthy: return (-2, 0.2, 0, 0)
+        }
     }
 }
 
@@ -871,6 +1117,8 @@ public struct PortraitRetouchParameters: Codable, Equatable, Sendable {
     public var enabled = false
     public var skinToneLevel = 0
     public var skinSmoothingLevel = 0
+    /// 膚色微調。舊 sidecar 沒有這個欄位時為預設（停用）。
+    public var skinToneFineTune = SkinToneFineTune()
 
     public init(enabled: Bool = false, skinToneLevel: Int = 0, skinSmoothingLevel: Int = 0) {
         self.enabled = enabled
@@ -878,13 +1126,15 @@ public struct PortraitRetouchParameters: Codable, Equatable, Sendable {
         self.skinSmoothingLevel = skinSmoothingLevel
     }
 
-    private enum CodingKeys: String, CodingKey { case enabled, skinToneLevel, skinSmoothingLevel }
+    private enum CodingKeys: String, CodingKey { case enabled, skinToneLevel, skinSmoothingLevel, skinToneFineTune }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
         skinToneLevel = try container.decodeIfPresent(Int.self, forKey: .skinToneLevel) ?? 0
         skinSmoothingLevel = try container.decodeIfPresent(Int.self, forKey: .skinSmoothingLevel) ?? 0
+        skinToneFineTune = try container.decodeIfPresent(SkinToneFineTune.self, forKey: .skinToneFineTune)
+            ?? SkinToneFineTune()
     }
 }
 

@@ -26,7 +26,12 @@ enum BatchPreviewSource: @unchecked Sendable {
 /// 批次預覽的有限容量最近使用快取；容量依估算的解碼影像位元組計算，不代表程序或 GPU 總記憶體上限。
 /// 檔案資訊不足或解碼時檔案變動就不快取。
 final class BatchPreviewSourceCache: @unchecked Sendable {
-    static let defaultByteLimit = 384 * 1024 * 1024
+    /// 實體記憶體的四分之一，夾在 384 MiB 與 3 GiB 之間；先除後夾，不會溢位。
+    static let defaultByteLimit: Int = {
+        let minimum: UInt64 = 384 * 1024 * 1024
+        let maximum: UInt64 = 3 * 1024 * 1024 * 1024
+        return Int(min(max(ProcessInfo.processInfo.physicalMemory / 4, minimum), maximum))
+    }()
 
     private struct FileStamp: Hashable {
         let requestedPath: String
@@ -86,7 +91,8 @@ final class BatchPreviewSourceCache: @unchecked Sendable {
     private var cachedBytes = 0
     private var epoch: UInt64 = 0
 
-    init(byteLimit: Int = BatchPreviewSourceCache.defaultByteLimit, entryLimit: Int = 2) {
+    /// 預設三筆：目前、下一張、上一張。
+    init(byteLimit: Int = BatchPreviewSourceCache.defaultByteLimit, entryLimit: Int = 3) {
         self.byteLimit = max(0, byteLimit)
         self.entryLimit = max(1, entryLimit)
     }
